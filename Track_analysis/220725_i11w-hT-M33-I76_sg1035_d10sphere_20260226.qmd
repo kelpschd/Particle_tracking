@@ -1,0 +1,1783 @@
+---
+title: "Particle tracking analysis"
+subtitle: "220725_i11w-hT-M33-I76_sg1035_d10sphere"
+author: "Dan Kelpsch"
+format:
+  html:
+    self-contained: true
+editor: visual
+---
+
+# Background
+
+Veronica conducted live imaging iNeuron spheres tracking Halo-TDP43, lysosomes (red), or mitochondria (green). CRISPR was also used to KD BORC expression which would limit lysosome movement into the neurite - this was examined using a non-targeting guide (sg100) and a targeting guide (sg1035), positively transfected cells are BFP+.
+
+# Load packages
+
+```{r}
+#| include: false
+#| label: Load packages
+list.of.packages <- c("tidyverse", "ggpubr", "viridis", "ggforce", "ggridges", "zoo")
+new.packages <- list.of.packages[!(list.of.packages %in% installed.packages()[,"Package"])]
+if(length(new.packages)) install.packages(new.packages)
+lapply(list.of.packages, library, character.only = TRUE)
+```
+
+# Load data
+
+```{r}
+tracks <- read.csv(file = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/all_nearest_organelle_combined.csv") %>%
+  select(-c("preprocess_blob_channel", 
+           "preprocess_mask_channel", 
+           "preprocess_apply_mask", 
+           "preprocess_median_filter_size", 
+           "preprocess_min_object_size",
+           "preprocess_dilation_radius",
+           "detect_threshold",
+           "detect_min_sigma",
+           "detect_max_sigma", 
+           "detect_gaussian_sigma",
+           "detect_normalize",
+           "filter_bin_size",
+           "filter_blob_filter",
+           "kalman_max_distance",
+           "kalman_max_missed",
+           "displacement_displacement_threshold",
+           "displacement_min_frames",
+           "self_intersections_max_crossings"))
+
+time_intervals <- read.csv(file = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/time_intervals.csv")
+
+dir.create("~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere//Output_graphs", showWarnings = FALSE)
+
+##round_any() is a function in the package plyr, but plyr has some 
+##compatibility issues with the tidyverse, thus just writing in the 
+##function manually
+round_any = function(x, accuracy, f=round){f(x/ accuracy) * accuracy}
+```
+
+```{r}
+time_intervals <- time_intervals %>%
+  group_by(Path,image_name) %>%
+  arrange(frame) %>%
+  mutate(
+    frame_duration = Time_sec - lag(Time_sec)
+  ) %>%
+  ungroup() %>%
+  arrange(Path, image_name, frame)
+```
+
+```{r}
+valid_tracks <- left_join(tracks, 
+                          time_intervals, 
+                          by = c("image_name" = "image_name",
+                                 "frame" = "frame"))
+```
+
+```{r}
+# split up filename
+valid_tracks <- valid_tracks %>%
+  separate(image_name,
+           into = c("guide", "well", "sample_id"),
+           sep = "_",
+           remove = FALSE) %>%
+  mutate(
+    well = as.numeric(str_remove(well, "^Well")), 
+    sample_id = as.numeric(str_remove(sample_id, "\\.nd2$"))
+  )
+```
+
+# Annotate data
+
+Update image information for pixel sizes and apply relevant calculations for distance
+
+```{r}
+pixel_size <- 0.108333333333333
+pause_thresh <- 0.1
+
+valid_tracks <- valid_tracks %>%
+  group_by(particle, image_name) %>%
+  arrange(frame, .by_group = TRUE) %>%
+  mutate(
+    y_um = y * pixel_size,
+    x_um = x * pixel_size, 
+    dy = y_um - lag(y_um), #change in y
+    dx = x_um - lag(x_um), #change in x
+    displacement = sqrt(dx^2 + dy^2), 
+    relative_frame = frame - first(frame),
+    instant_velocity = displacement/frame_duration,
+    lysosome_inside = as.logical(lysosome_inside),
+    mitochondria_inside = as.logical(mitochondria_inside),
+    lysosome_centroid_dist = lysosome_centroid_dist * pixel_size,
+    lysosome_edge_dist = lysosome_edge_dist * pixel_size,
+    mitochondria_centroid_dist = mitochondria_centroid_dist * pixel_size,
+    mitochondria_edge_dist = mitochondria_edge_dist * pixel_size,
+    lysosome_edge_dist = ifelse(lysosome_inside, 0, lysosome_edge_dist),
+    mitochondria_edge_dist = ifelse(mitochondria_inside, 0, mitochondria_edge_dist),
+    mitochondria_bin = case_when(
+      mitochondria_inside == TRUE ~ "Inside", 
+      mitochondria_inside == FALSE & mitochondria_edge_dist <= 1 ~ "Nearby",
+      mitochondria_inside == FALSE & mitochondria_edge_dist > 1 ~ "Far"
+      ),
+    lysosome_bin = case_when(
+      lysosome_inside == TRUE ~ "Inside", 
+      lysosome_inside == FALSE & lysosome_edge_dist <= 1 ~ "Nearby",
+      lysosome_inside == FALSE & lysosome_edge_dist > 1 ~ "Far"
+    ),
+    paused = displacement < pause_thresh,
+    paused = ifelse(is.na(paused), FALSE, paused),
+    running = !paused,
+    run_id = cumsum(running != lag(running, default = first(running)))
+  ) %>%
+  ungroup()
+```
+
+# Summarize data
+
+```{r}
+track_summary <- valid_tracks %>%
+  group_by(particle, image_name) %>%
+  arrange(frame, .by_group = TRUE) %>%
+  mutate(start_pause = paused & !lag(paused, default = FALSE)) %>%
+  summarise(
+    track_start_y = first(y_um),
+    track_start_x = first(x_um),
+    track_end_y = last(y_um),
+    track_end_x = last(x_um),
+    duration_frames = last(frame) - first(frame),
+    duration_time = last(Time_sec) - first(Time_sec), 
+    net_displacement = sqrt((last(y_um) - first(y_um))^2 + (last(x_um) - first(x_um))^2),
+    path_length = sum(displacement, na.rm = TRUE),
+    velocity = path_length/duration_time,
+    net_velocity = net_displacement/duration_time,
+    max_velocity = max(instant_velocity, na.rm = TRUE),
+    stdev_velocity = sd(instant_velocity, na.rm = TRUE),
+    straightness = net_displacement / path_length,
+    radius_of_gyration = sqrt(mean((y - mean(y))^2 + (x - mean(x))^2)),
+    pauses = sum(start_pause),
+    average_pearson_0_1 = mean(pearson_0_1, na.rm = TRUE),
+    average_pearson_0_2 = mean(pearson_0_2, na.rm = TRUE),
+    average_M1_0_1 = mean(M1_0_1, na.rm = TRUE),
+    average_M2_0_1 = mean(M2_0_1, na.rm = TRUE),
+    average_mito_centroid_dist = mean(mitochondria_centroid_dist),
+    average_mito_edge_dist = mean(mitochondria_edge_dist),
+    frames_puncta_in_mito_mask = sum(mitochondria_inside, na.rm = TRUE),
+    frames_puncta_near_mito_mask = sum(mitochondria_bin == "Nearby"),
+    average_lyso_centroid_dist = mean(lysosome_centroid_dist),
+    average_lyso_edge_dist = mean(lysosome_edge_dist),
+    frames_puncta_in_lyso_mask = sum(lysosome_inside, na.rm = TRUE),
+    frames_puncta_near_lyso_mask = sum(lysosome_bin == "Nearby"),
+    frac_coloc = mean(pearson_0_1 > 0.33, na.rm = TRUE),
+  ) %>%
+  separate(image_name,
+           into = c("guide", "well", "sample_id"),
+           sep = "_",
+           remove = FALSE) %>%
+  mutate(
+    well = as.numeric(str_remove(well, "^Well")), 
+    sample_id = as.numeric(str_remove(sample_id, "\\.nd2$"))
+  )
+```
+
+# Colocalization and proximity analysis
+
+```{r}
+rg_track <- function(x, y) {
+  xcm <- mean(x)
+  ycm <- mean(y)
+  sqrt(mean((x - xcm)^2 + (y - ycm)^2))
+}
+
+organelle_track_summary <- track_summary %>%
+  mutate(
+    coloc_bin = case_when(
+      frac_coloc >= 2/3 ~ "high",
+      frac_coloc >= 1/3 ~ "medium",
+      TRUE              ~ "low"),
+    Mitochondria =  case_when(average_mito_edge_dist <= 1 ~ "Nearby", 
+                              average_mito_edge_dist > 1 ~ "Far"),
+    Lysosome = case_when(average_lyso_edge_dist <= 1 ~ "Nearby",
+                         average_lyso_edge_dist > 1 ~ "Far"),
+    r_bin = cut(
+      average_pearson_0_1,
+      breaks = c(-Inf, 0.23, Inf),
+      labels = c("<0.23", "≥0.23"),
+      right = FALSE
+    )
+  ) %>%
+  pivot_longer(cols = c(Mitochondria, Lysosome),
+               names_to = "organelle",
+               values_to = "state") 
+```
+
+## Graphing tracks
+
+```{r}
+ggplot(valid_tracks, 
+       aes(x = relative_frame, 
+           y = displacement, 
+           group = particle,
+           color = guide)) +
+  theme_bw() +
+  geom_line(alpha = 0.6) +
+    labs(x = "Frame (relative)",
+       y = "Particle displacement per frame (µm)") +
+  theme(
+    axis.text.x = element_text(face = 'bold'), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_wrap(~well, ncol = 4)
+
+ggsave("all_tracks.pdf", width = 6, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+#ggsave("all_tracks.svg", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+```
+
+# Track summary
+
+```{r}
+track_summary %>%
+  group_by(guide) %>%
+  summarize(count = n())
+```
+
+## Track duration (time)
+
+```{r}
+y_lim <- track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(duration_time) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 5, ceiling)
+
+ggplot(data = track_summary,
+       aes(x = guide,
+           y = duration_time)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(aes(color = factor(well)), width = 0.2) +
+  #geom_point(position = position_jitterdodge(jitter.width = 0.2)) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Guide RNA",
+       y = "Track duration (s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+ggsave("track_duration_time.pdf", width = 4, height = 5, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+y_lim <- track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(duration_frames) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 5, ceiling)
+
+ggplot(data = track_summary,
+       aes(x = guide,
+           y = duration_frames)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(aes(color = factor(well)), width = 0.2) +
+  #geom_point(position = position_jitterdodge(jitter.width = 0.2)) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Guide RNA",
+       y = "Track duration (frames)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+ggsave("track_duration_frames.pdf", width = 4, height = 5, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+y_lim <- track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(net_displacement) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 5, ceiling)
+
+ggplot(data = track_summary,
+       aes(x = guide,
+           y = net_displacement)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(aes(color = factor(well)), width = 0.2) +
+  #geom_point(position = position_jitterdodge(jitter.width = 0.2)) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Guide RNA",
+       y = "Net displacement (µm)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+ggsave("net_displacement.pdf", width = 4, height = 5, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+#ggsave("net_displacement.svg", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+```
+
+# Colocalization testing
+
+```{r}
+valid_tracks %>% group_by(image_name, particle) %>% count()
+```
+
+```{r}
+ggplot(valid_tracks, 
+       aes(x = relative_frame, 
+           y = factor(particle),  # each particle as a row
+           fill = factor(lysosome_bin, c("Inside", "Nearby", "Far")))) +
+  geom_tile() +
+  scale_fill_manual(values = c("Inside" = "red",
+                               "Nearby" = "orange",
+                               "Far" = "lightgrey")) +
+  labs(x = "Frame (relative)", 
+       y = "Particle track", 
+       fill = "Lysosome distance") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(face = 'bold'),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_blank(),   # hides particle IDs if too many
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'),
+    panel.background = element_blank(),
+    panel.grid = element_blank()) +
+  facet_col(~guide, scales = "free_y", space = "free")
+
+ggsave("20250904_lyso_heatmap.pdf", width = 6, height = 6, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+ggplot(valid_tracks, 
+       aes(x = relative_frame, 
+           y = factor(particle),  # each particle as a row
+           fill = factor(mitochondria_bin, c("Inside", "Nearby", "Far")))) +
+  geom_tile() +
+  scale_fill_manual(values = c("Inside" = "red",
+                               "Nearby" = "orange",
+                               "Far" = "lightgrey")) +
+  labs(x = "Frame (relative)", 
+       y = "Particle track", 
+       fill = "Mitochondria distance") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(face = 'bold'),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_blank(),   # hides particle IDs if too many
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'),
+    panel.background = element_blank(),
+    panel.grid = element_blank()) +
+  facet_col(~guide, scales = "free_y", space = "free")
+
+ggsave("20250904_mito_heatmap.pdf", width = 6, height = 6, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+```
+
+```{r}
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(velocity) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 0.5, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_velocity.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+organelle_track_summary_anova <- aov(
+  data = organelle_track_summary,
+  formula = velocity ~ state * organelle
+  )
+
+summary(organelle_track_summary_anova)
+
+organelle_track_summary %>%
+  filter(organelle == "Lysosome",
+         guide == "sg100") %>%
+  compare_means(
+    formula = velocity ~ state,
+    p.adjust.method = "bonf",
+    method = "t.test"
+    )
+
+test <- organelle_track_summary %>%
+  filter(guide == "sg100",
+         organelle == "Lysosome",
+         frames_puncta_near_lyso_mask < 4,
+         state == "Far") %>%
+  arrange(desc(velocity))
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(net_velocity) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 0.5, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = net_velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_NetVelocity.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+organelle_track_summary_anova <- aov(
+  data = organelle_track_summary,
+  formula = net_velocity ~ state * organelle
+  )
+
+summary(organelle_track_summary_anova)
+
+organelle_track_summary %>%
+  filter(organelle == "Lysosome",
+         guide == "sg100") %>%
+  compare_means(
+    formula = net_velocity ~ state,
+    p.adjust.method = "bonf",
+    method = "t.test"
+    )
+
+test <- organelle_track_summary %>%
+  filter(guide == "sg100",
+         organelle == "Lysosome",
+         frames_puncta_near_lyso_mask < 4,
+         state == "Far") %>%
+  arrange(desc(net_velocity))
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(max_velocity) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 0.5, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = max_velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Maximum particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_maxVelocity.pdf", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(path_length) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 5, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = path_length,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Path length (µm)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_pathLength.pdf", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(net_displacement) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 5, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = net_displacement,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Net displacement (µm)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_netDisplacement.pdf", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(duration_time) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 4, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = duration_time,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Track duration (s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_durationTime.pdf", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(duration_frames) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 4, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = duration_frames,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Track duration (frames)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_durationFrames.pdf", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(radius_of_gyration) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 4, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = radius_of_gyration,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Average radius of gyration (µm)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_gyration.pdf", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(straightness) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 1.1, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = straightness,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/11)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Straightness") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggsave("20250904_organelle_straightness.pdf", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+organelle_track_summary <- organelle_track_summary %>%
+  mutate(rg_disp_ratio = radius_of_gyration / net_displacement)
+
+ggplot(organelle_track_summary, aes(x = rg_disp_ratio)) +
+  geom_histogram(bins = 40) +
+  theme_bw() +
+  labs(x = "Rg / Net displacement", y = "Count")
+
+ggplot(organelle_track_summary, 
+       aes(x = net_displacement, 
+           y = radius_of_gyration,
+           color = guide)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(intercept = 0, slope = 0.5, color = "red", linetype = "dashed") +
+  theme_bw() +
+  labs(x = "Net displacement (µm)", y = "Radius of gyration (µm)")
+
+ggsave("20250904_organelle_gyrationVDisplacement.pdf", width = 4, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+ggplot(organelle_track_summary, 
+       aes(x = straightness, 
+           y = rg_disp_ratio, 
+           color = factor(state, c("Nearby", "Far")))) +
+  geom_point(alpha = 1, size = 2) +
+  theme_bw() +
+  labs(x = "Straightness (net disp / path length)", 
+       y = "Rg / Net displacement") +
+  facet_grid(~organelle)
+
+organelle_track_summary <- organelle_track_summary %>%
+  mutate(motion_class = case_when(
+    straightness >= 0.8 ~ "Directed",
+    straightness >= 0.5 ~ "Mixed",
+    TRUE ~ "Confined"
+  ))
+
+ggplot(organelle_track_summary, aes(x = organelle, fill = motion_class)) +
+  geom_bar(position = "fill") +
+  theme_bw() +
+  labs(y = "Proportion", x = "Organelle state")
+
+```
+
+Analysis to try:\
+Does velocity change near transitions Far\>Near versus Near\>Far?
+
+```{r}
+organelle_track_summary %>%
+  filter(organelle == "Lysosome") %>%
+  compare_means(
+    formula = net_displacement ~ state,
+    p.adjust.method = "bonf",
+    method = "t.test"
+    )
+```
+
+```{r}
+organelle_track_summary <- organelle_track_summary %>%
+  mutate(lysosome_pearson =  case_when(average_pearson_0_1 <= 0.2 ~ "Not colocalized", 
+                                       average_pearson_0_1 > 0.2 ~ "Colocalized"))
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(velocity) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 1.1, ceiling)
+
+ggplot(data = organelle_track_summary,
+       aes(x = factor(lysosome_pearson, c("Not colocalized", "Colocalized")),
+           y = velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/11)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Straightness") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+```
+
+```{r}
+dist_summary <- valid_tracks %>% 
+  filter(!is.na(instant_velocity), !is.na(lysosome_edge_dist)) %>%
+  mutate(dist_bin = cut(lysosome_edge_dist,
+                        breaks = c(-1, 0, 1, 5, 10, 50, 500),
+                        include.lowest = TRUE)) %>%
+  group_by(guide, dist_bin) %>%
+  summarise(
+    median_v = median(instant_velocity, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  )
+
+ggplot(dist_summary, aes(x = dist_bin, y = median_v, group = 1)) +
+  geom_point() +
+  geom_line() +
+  labs(x = "Distance to nearest organelle (µm, binned)",
+       y = "Median instantaneous velocity (µm/s)") +
+  facet_grid(~guide)
+
+valid_tracks %>%
+  filter(!is.na(instant_velocity), !is.na(lysosome_edge_dist)) %>%
+  mutate(dist_bin = cut(
+    lysosome_edge_dist,
+    breaks = c(-1, 0, 2, 5, 10, 500),
+    include.lowest = TRUE
+  )) %>%
+  count(dist_bin)
+
+ggplot(valid_tracks %>%
+         filter(!is.na(instant_velocity), !is.na(lysosome_edge_dist)) %>%
+         mutate(dist_bin = cut(lysosome_edge_dist,
+                               breaks = c(-1, 0, 1.85, 4.62, 10, 500),
+                               include.lowest = TRUE)),
+       aes(x = dist_bin, 
+           y = instant_velocity)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.2, alpha = 0.1) +
+  #geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.1) +
+  coord_cartesian(ylim = quantile(valid_tracks$instant_velocity, 
+                                  c(0.01, 0.99), na.rm = TRUE)) +
+  labs(x = "Distance to lysosome edge (µm)", 
+       y = "Instantaneous velocity (µm/s)") +
+  facet_grid(~guide)
+ggsave("20251212_instant_velocity_lyso.pdf", width = 6, height = 5, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+dist_summary <- valid_tracks %>% 
+  filter(!is.na(instant_velocity), !is.na(mitochondria_edge_dist)) %>%
+  mutate(dist_bin = cut(mitochondria_edge_dist,
+                        breaks = c(-1, 0, 1, 5, 10, 50, 500),
+                        include.lowest = TRUE)) %>%
+  group_by(guide, dist_bin) %>%
+  summarise(
+    median_v = median(instant_velocity, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  )
+
+ggplot(dist_summary, aes(x = dist_bin, y = median_v, group = 1)) +
+  geom_point() +
+  geom_line() +
+  labs(x = "Distance to nearest mitochondria (µm, binned)",
+       y = "Median instantaneous velocity (µm/s)") +
+  facet_grid(~guide)
+
+dist_summary <- valid_tracks %>% 
+  filter(!is.na(instant_velocity), !is.na(mitochondria_edge_dist)) %>%
+  mutate(dist_bin = cut(mitochondria_edge_dist,
+                        breaks = c(-1, 0, 1, 5, 10, 50, 500),
+                        include.lowest = TRUE)) %>%
+  group_by(guide, dist_bin) %>%
+  summarise(
+    median_v = median(instant_velocity, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  )
+
+ggplot(dist_summary, aes(x = dist_bin, y = median_v, group = 1)) +
+  geom_point() +
+  geom_line() +
+  labs(x = "Distance to nearest mitochondria (µm, binned)",
+       y = "Median instantaneous velocity (µm/s)") +
+  facet_grid(~guide)
+```
+
+```{r}
+ggplot(valid_tracks %>% 
+         filter(!is.na(instant_velocity), !is.na(lysosome_edge_dist)) %>% 
+         filter(lysosome_inside == "True"),
+  aes(x = instant_velocity, 
+      fill = guide)) +
+  geom_density(alpha = 0.7) +
+  labs(x = "Instantaneous velocity (µm/s)",
+       y = "Density") +
+  theme_bw() 
+```
+
+```{r}
+ggplot(valid_tracks %>%
+         filter(!is.na(instant_velocity), !is.na(mitochondria_edge_dist)) %>%
+         mutate(dist_bin = cut(mitochondria_edge_dist,
+                               breaks = c(-1, 0, 1.85, 4.62, 10, 50, 500),
+                               include.lowest = TRUE)),
+       aes(x = dist_bin, 
+           y = instant_velocity)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.2, alpha = 0.1) +
+  #geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.1) +
+  coord_cartesian(ylim = quantile(valid_tracks$instant_velocity, 
+                                  c(0.01, 0.99), na.rm = TRUE)) +
+  labs(x = "Distance to mitochondria edge (µm)", 
+       y = "Instantaneous velocity (µm/s)") +
+  facet_grid(~guide)
+
+ggsave("20251212_instant_velocity_mito.pdf", width = 6, height = 5, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+```
+
+```{r}
+ggplot(valid_tracks %>% filter(relative_frame != 0), 
+       aes(x = relative_frame, 
+           y = factor(particle),  # each particle as a row
+           fill = instant_velocity)) +
+  geom_tile() +
+    scale_fill_gradientn(colors = c(
+      "lightgrey",
+      "orange",
+      "red"
+    )) +
+  labs(x = "Frame (relative)", 
+       y = "Particle track", 
+       fill = "Instant velocity") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(face = 'bold'),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_blank(),   # hides particle IDs if too many
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'),
+    panel.background = element_blank(),
+    panel.grid = element_blank()) +
+  facet_col(~guide, scales = "free_y", space = "free")
+
+ggsave("20251212_instant_velocity.pdf", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+```
+
+```{r}
+#| label: Pearson histograms
+ggplot(organelle_track_summary,
+  aes(x = average_pearson_0_1, 
+      fill = guide)) +
+  geom_density(alpha = 0.7) +
+  labs(x = "Pearson r (Ribosome:Lysosome)",
+       y = "Density") +
+  theme_bw() +
+  geom_vline(xintercept = 0.23, color = "red", linetype = "dotted")
+
+ggsave("coloc_RiboLyso_avg_dist.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+ggplot(organelle_track_summary,
+  aes(x = average_pearson_0_2, 
+      fill = guide)) +
+  geom_density(alpha = 0.7) +
+  labs(x = "Pearson r (Ribosome:Mitochondria)",
+       y = "Density") +
+  theme_bw() 
+
+ggsave("coloc_RiboMito_avg_dist.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+ggplot(valid_tracks,
+  aes(x = pearson_0_1, 
+      fill = guide)) +
+  geom_density(alpha = 0.7) +
+  labs(x = "Pearson r (Ribosome:Lysosome)",
+       y = "Density") +
+  theme_bw() +
+  geom_vline(xintercept = 0.33, color = "red", linetype = "dotted")
+
+ggsave("coloc_RiboLyo_dist.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+ggplot(valid_tracks,
+  aes(x = pearson_0_2, 
+      fill = guide)) +
+  geom_density(alpha = 0.7) +
+  labs(x = "Pearson r (Ribosome:Mitochondria)",
+       y = "Density") +
+  theme_bw() 
+
+ggsave("coloc_RiboMito_dist.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+```
+
+```{r}
+ggplot(valid_tracks, 
+       aes(x = relative_frame, 
+           y = factor(particle),  # each particle as a row
+           fill = pearson_0_1)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "lightgrey", high = "red") +
+  # scale_fill_manual(values = c("Inside" = "red",
+  #                              "Nearby" = "orange",
+  #                              "Far" = "lightgrey")) +
+  labs(x = "Frame (relative)", 
+       y = "Particle track", 
+       fill = "Pearson R") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(face = 'bold'),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_blank(),   # hides particle IDs if too many
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'),
+    panel.background = element_blank(),
+    panel.grid = element_blank()) +
+  facet_col(~guide, scales = "free_y", space = "free")
+```
+
+```{r}
+quantile(valid_tracks$instant_velocity, probs = c(0.05, 0.1), na.rm = TRUE)
+threshold = 0.12156392
+
+valid_tracks <- valid_tracks %>%
+  filter(!is.na(pearson_0_1), !is.na(instant_velocity), !is.na(guide)) %>%
+  mutate(
+    r_bin = cut(
+      pearson_0_1,
+      breaks = c(-Inf, 0.33, Inf),
+      labels = c("<0.33", "≥0.33"),
+      right = FALSE
+    )
+  )
+
+valid_tracks %>%
+  mutate(low_v = instant_velocity < threshold) %>%
+  group_by(r_bin, guide) %>%
+  summarise(p_low = mean(low_v), n = n())
+
+y_lim <- valid_tracks %>%
+  #filter(Outlier == "Normal") %>%
+  pull(instant_velocity) %>%
+  max(., na.rm = TRUE) %>%
+  round_any(., 5, ceiling)
+
+ggplot(valid_tracks, 
+       aes(x = r_bin, 
+           y = instant_velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.05) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pearson r bin",
+       y = "Instantaneous velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+ggplot(valid_tracks, 
+       aes(x = r_bin, 
+           y = instant_velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.05) +
+  theme_bw() +
+  coord_cartesian(ylim = c(0, 1.5)) +
+  labs(x = "Pearson r bin",
+       y = "Instantaneous velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+lysosome_instVel_anova <- aov(
+  data = valid_tracks,
+  formula = instant_velocity ~ r_bin
+  )
+
+summary(lysosome_instVel_anova)
+
+valid_tracks %>%
+  compare_means(
+    formula = instant_velocity ~ r_bin,
+    p.adjust.method = "bonf",
+    method = "t.test"
+    )
+```
+
+```{r}
+y_lim <- organelle_track_summary %>%
+  #filter(Outlier == "Normal") %>%
+  pull(velocity) %>%
+  max(., na.rm = TRUE) %>%
+  round_any(., 5, ceiling)
+
+ggplot(organelle_track_summary, 
+       aes(x = r_bin, 
+           y = velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.05) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pearson r bin",
+       y = "Instantaneous velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+ggplot(organelle_track_summary, 
+       aes(x = r_bin, 
+           y = velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.05) +
+  theme_bw() +
+  coord_cartesian(ylim = c(0, 1.5)) +
+  labs(x = "Pearson r bin",
+       y = "Instantaneous velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+lysosome_summaryVel_anova <- aov(
+  data = organelle_track_summary %>% filter(guide == "sg100"),
+  formula = velocity ~ r_bin
+  )
+
+summary(lysosome_instVel_anova)
+
+organelle_track_summary %>% 
+  filter(guide == "sg100") %>%
+  compare_means(
+    formula = velocity ~ r_bin,
+    p.adjust.method = "bonf",
+    method = "t.test"
+    )
+```
+
+```{r}
+ggplot(organelle_dat, aes(x = pearson_0_1, y = instant_velocity)) +
+  geom_point(alpha = 0.05, size = 0.5) +
+  geom_smooth(method = "gam", formula = y ~ s(x), se = TRUE) +
+  labs(x = "Pearson r", 
+       y = "Instantaneous velocity") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~guide)
+
+ggplot(organelle_dat, aes(x = lysosome_edge_dist_mod, y = instant_velocity)) +
+  geom_point(alpha = 0.05, size = 0.5) +
+  geom_smooth(method = "gam", formula = y ~ s(x), se = TRUE) +
+  labs(x = "Lysosome edge distance (µm)", 
+       y = "Instantaneous velocity") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~guide)
+```
+
+```{r}
+# Work on binning tracks into catagories based on how many of the frames are colocalized
+ggplot(organelle_track_summary,
+  aes(x = frac_coloc, 
+      fill = guide)) +
+  geom_density(alpha = 0.7) +
+  labs(x = "Pearson r (Ribosome:Lysosome)",
+       y = "Density") +
+  theme_bw() +
+  geom_vline(xintercept = 0.23, color = "red", linetype = "dotted")
+
+y_lim <- organelle_track_summary %>%
+  #filter(Outlier == "Normal") %>%
+  pull(velocity) %>%
+  max(., na.rm = TRUE) %>%
+  round_any(., 1, ceiling)
+
+ggplot(organelle_track_summary, 
+       aes(x = factor(coloc_bin, c("low", "medium", "high")), 
+           y = velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pearson r bin",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+##
+y_lim <- organelle_track_summary %>%
+  #filter(Outlier == "Normal") %>%
+  pull(velocity) %>%
+  max(., na.rm = TRUE) %>%
+  round_any(., 1, ceiling)
+
+ggplot(organelle_track_summary, 
+       aes(x = factor(coloc_bin, c("low", "medium", "high")), 
+           y = max_velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pearson r bin",
+       y = "Maximum track velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+##
+y_lim <- organelle_track_summary %>%
+  #filter(Outlier == "Normal") %>%
+  pull(path_length) %>%
+  max(., na.rm = TRUE) %>%
+  round_any(., 1, ceiling)
+
+ggplot(organelle_track_summary, 
+       aes(x = factor(coloc_bin, c("low", "medium", "high")), 
+           y = path_length, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pearson r bin",
+       y = "Path length (µm)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'))
+
+##
+y_lim <- organelle_track_summary %>%
+  #filter(Outlier == "Normal") %>%
+  pull(net_displacement) %>%
+  max(., na.rm = TRUE) %>%
+  round_any(., 1, ceiling)
+
+ggplot(organelle_track_summary, 
+       aes(x = factor(coloc_bin, c("low", "medium", "high")), 
+           y = net_displacement, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pearson r bin",
+       y = "Net displacement (µm)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'))
+
+##
+y_lim <- organelle_track_summary %>%
+  #filter(Outlier == "Normal") %>%
+  pull(duration_time) %>%
+  max(., na.rm = TRUE) %>%
+  round_any(., 1, ceiling)
+
+ggplot(organelle_track_summary, 
+       aes(x = factor(coloc_bin, c("low", "medium", "high")), 
+           y = duration_time, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pearson r bin",
+       y = "Duration (s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'))
+
+##
+y_lim <- organelle_track_summary %>%
+  #filter(Outlier == "Normal") %>%
+  pull(duration_frames) %>%
+  max(., na.rm = TRUE) %>%
+  round_any(., 1, ceiling)
+
+ggplot(organelle_track_summary, 
+       aes(x = factor(coloc_bin, c("low", "medium", "high")), 
+           y = duration_frames, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pearson r bin",
+       y = "Duration (frames)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'))
+```
+
+```{r}
+organelle_track_summary %>%
+  filter(organelle == "Lysosome") %>%
+  mutate(
+    proximity = average_pearson_0_1 > 0.23,
+    nearby =  average_lyso_edge_dist <= 1,
+    state = case_when(
+      nearby & proximity ~ "near + coloc",
+      nearby & !proximity ~ "near only",
+      !nearby & proximity ~ "coloc only",
+      TRUE ~ "far"
+    )
+  ) %>%
+  ggplot(aes(
+    x = state, 
+           y = velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  # scale_y_continuous(
+  #   labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+  #   breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  coord_cartesian(ylim = c(0, 3)) +
+  labs(x = "Pearson r bin",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+
+test <- organelle_track_summary %>%
+  mutate(
+    proximity = average_pearson_0_1 > 0.23,
+    nearby =  average_lyso_edge_dist <= 1,
+    state = case_when(
+      nearby & proximity ~ "near + coloc",
+      nearby & !proximity ~ "near only",
+      !nearby & proximity ~ "coloc only",
+      TRUE ~ "far"
+    )
+  ) %>%
+  filter(state == "near only", guide == "sg100") %>%
+  select(image_name, particle, velocity) %>%
+  filter(velocity < 1) %>%
+  select()
+```
+
+```{r}
+ggplot(valid_tracks,
+  aes(x = instant_velocity, 
+      fill = guide)) +
+  geom_density(alpha = 0.7) +
+  labs(x = "Instant velocity",
+       y = "Density") +
+  theme_bw() + 
+  geom_vline(xintercept = 0.1, color = "red", linetype = "dotted")
+
+pause_thresh <- quantile(valid_tracks$instant_velocity, #10% slowest frames
+                         0.1, 
+                         na.rm = TRUE)
+
+valid_tracks <- valid_tracks %>%
+  mutate(
+    paused = instant_velocity < pause_thresh,
+    paused = ifelse(is.na(paused), FALSE, paused)
+  )
+
+pauses <- valid_tracks %>% 
+  group_by(image_name, particle) %>%
+  mutate(start_pause = paused & !lag(paused, default = FALSE)) %>%
+  summarise(pauses = sum(start_pause), .groups = "drop") %>%
+  right_join(valid_tracks)
+
+ggplot(pauses, 
+       aes(x = lysosome_edge_dist, 
+           y = pauses)) +
+  geom_point()
+```
+
+I have issues with this approach, need to work more on if it reverses or stops in the path to consider directionality for 'pausing'
+
+```{r}
+ggplot(valid_tracks,
+  aes(x = displacement, 
+      fill = guide)) +
+  geom_density(alpha = 0.7) +
+  labs(x = "Pearson r (Ribosome:Mitochondria)",
+       y = "Density") +
+  theme_bw() 
+
+# # Count continual pause streaks
+# pauses <- valid_tracks %>% 
+#   group_by(image_name, particle) %>%
+#   mutate(start_pause = paused & !lag(paused, default = FALSE)) %>%
+#   summarise(pauses = sum(start_pause), .groups = "drop") %>%
+#   right_join(valid_tracks)
+
+ggplot(pauses, 
+       aes(x = instant_velocity, 
+           y = pauses)) +
+  geom_point()
+
+y_lim = 10
+
+ggplot(pauses, 
+       aes(x = factor(pauses), 
+           y = instant_velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.05) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Count of pauses",
+       y = "Instant velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'))
+
+ggplot(pauses, 
+       aes(x = factor(paused), 
+           y = instant_velocity, 
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.05) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/5)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Count of pauses",
+       y = "Instant velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold',),
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'),
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold'))
+
+y_lim <- organelle_track_summary %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(velocity) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 0.5, ceiling)
+
+ggplot(data = organelle_track_summary %>% filter(organelle == "Lysosome"),
+       aes(x = factor(pauses),
+           y = velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Pauses",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold'), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) 
+ggsave("20250904_velocityVpauses.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+ggplot(data = organelle_track_summary %>% filter(pauses == 0),
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+
+ggplot(data = organelle_track_summary %>% filter(pauses == 0),
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+ggsave("20250904_organelle_velocity_noPauses.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+
+organelle_track_summary_anova <- aov(
+  data = organelle_track_summary %>% filter(pauses == 0,
+                                 organelle == "Lysosome"),
+  formula = velocity ~ state
+  )
+
+summary(organelle_track_summary_anova)
+
+organelle_track_summary %>%
+  filter(pauses == 0,
+         organelle == "Lysosome",
+         guide == "sg100") %>%
+  compare_means(
+    formula = velocity ~ state,
+    p.adjust.method = "bonf",
+    method = "t.test"
+    )
+
+test <- organelle_track_summary %>%
+  filter(guide == "sg100",
+         organelle == "Lysosome",
+         frames_puncta_near_lyso_mask < 4,
+         state == "Far") %>%
+  arrange(desc(velocity))
+
+ggplot(data = organelle_track_summary %>% filter(pauses > 0),
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+ggsave("20250904_organelle_velocity_PausedParticles.png", width = 5, height = 4, path = "~/Documents/DataTecnica/TTU/Particle_tracking/Data/Sphere/220725_i11w-hT-M33-I76_sg1035_d10sphere/Output_graphs/")
+```
+
+What about leading versus trailing?? I might have to run more of an analysis on the kymograph itself via python?
+
+Work on getting tracks split into run and pause states to recapture average velocities within states
+
+Can consider the kymograph approach a bit more - use Alena's neurite segmentation algoritim to generate neurite masks, skeletonize neruites, 'choose' spans (30 µm used in literature) and generate all kymographs along those spans - this would be agnostic to particles and tracks
+
+```{r}
+run_segments <- valid_tracks %>%
+  group_by(image_name, particle, run_id, guide) %>%
+  arrange(frame, .by_group = TRUE) %>%
+  mutate(
+    running = !paused
+  ) %>%
+  filter(running) %>%
+  group_by(image_name, particle, run_id, guide) %>%
+  summarise(
+    n_frames = n(),
+    track_start_y = first(y_um),
+    track_start_x = first(x_um),
+    track_end_y = last(y_um),
+    track_end_x = last(x_um),
+
+    duration_frames = last(frame) - first(frame),
+    duration_time = (max(Time_sec, na.rm = TRUE) - min(Time_sec, na.rm = TRUE)),
+
+    net_displacement = sqrt((last(y_um) - first(y_um))^2 + (last(x_um) - first(x_um))^2),
+    path_length = sum(displacement, na.rm = TRUE),
+
+    velocity = if_else(duration_time > 0, path_length / duration_time, NA_real_),
+    net_velocity = if_else(duration_time > 0, net_displacement / duration_time, NA_real_),
+
+    max_velocity = max(instant_velocity, na.rm = TRUE),
+    stdev_velocity = sd(instant_velocity, na.rm = TRUE),
+    straightness = if_else(path_length > 0, net_displacement / path_length, NA_real_),
+
+    radius_of_gyration = sqrt(mean((y_um - mean(y_um))^2 + (x_um - mean(x_um))^2, na.rm = TRUE)),
+
+    average_pearson_0_1 = mean(pearson_0_1, na.rm = TRUE),
+    average_pearson_0_2 = mean(pearson_0_2, na.rm = TRUE),
+    average_M1_0_1 = mean(M1_0_1, na.rm = TRUE),
+    average_M2_0_1 = mean(M2_0_1, na.rm = TRUE),
+
+    average_mito_centroid_dist = mean(mitochondria_centroid_dist, na.rm = TRUE),
+    average_mito_edge_dist = mean(mitochondria_edge_dist, na.rm = TRUE),
+    frames_puncta_in_mito_mask = sum(mitochondria_inside == TRUE, na.rm = TRUE),
+    frames_puncta_near_mito_mask = sum(mitochondria_bin == "Nearby", na.rm = TRUE),
+
+    average_lyso_centroid_dist = mean(lysosome_centroid_dist, na.rm = TRUE),
+    average_lyso_edge_dist = mean(lysosome_edge_dist, na.rm = TRUE),
+    frames_puncta_in_lyso_mask = sum(lysosome_inside == TRUE, na.rm = TRUE),
+    frames_puncta_near_lyso_mask = sum(lysosome_bin == "Nearby", na.rm = TRUE),
+
+    frac_coloc = mean(pearson_0_1 > 0.33, na.rm = TRUE),
+
+    .groups = "drop"
+  ) %>%
+  filter(n_frames >= 3) %>%   # optional but strongly recommended
+  separate(image_name, into = c("guide", "well", "sample_id"), sep = "_", remove = FALSE) %>%
+  mutate(
+    well = as.numeric(str_remove(well, "^Well")),
+    sample_id = as.numeric(str_remove(sample_id, "\\.nd2$")),
+    Mitochondria =  case_when(average_mito_edge_dist <= 1 ~ "Nearby", 
+                              average_mito_edge_dist > 1 ~ "Far"),
+    Lysosome = case_when(average_lyso_edge_dist <= 1 ~ "Nearby",
+                         average_lyso_edge_dist > 1 ~ "Far"),
+  ) %>%
+  pivot_longer(cols = c(Mitochondria, Lysosome),
+               names_to = "organelle",
+               values_to = "state") 
+
+y_lim <- run_segments %>% 
+  #filter(Outlier == "Normal") %>%
+  pull(velocity) %>% 
+  max(., na.rm = TRUE) %>% 
+  round_any(., 0.5, ceiling)
+
+ggplot(data = run_segments,
+       aes(x = factor(state, c("Nearby", "Far")),
+           y = velocity,
+           fill = guide)) +
+  geom_boxplot(outlier.shape = NA) +
+  #geom_jitter(width = 0.2) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.2) +
+  theme_bw() +
+  scale_y_continuous(
+    labels = scales::comma, limits = c(0,y_lim), #c(lower limit, upper limit)
+    breaks = seq(0,y_lim,y_lim/10)) +  #seq(lower limit, upper limit, tick frequency)
+  labs(x = "Puncta nearby organelle mask (≤ 1 µm)",
+       y = "Particle velocity (µm/s)") +
+  theme(
+    axis.text.x = element_text(face = 'bold', angle = 45, hjust = 1), 
+    axis.title.x = element_text(face = 'bold'),
+    axis.text.y = element_text(face = 'bold'), 
+    axis.title.y = element_text(face = 'bold'),
+    legend.title = element_text(face = 'bold'),
+    legend.text = element_text(face = 'bold'),
+    strip.text.x = element_text(face = 'bold')) +
+  facet_grid(~organelle)
+```
